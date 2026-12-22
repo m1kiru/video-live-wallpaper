@@ -6,6 +6,7 @@ import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.util.Log
 import android.view.SurfaceHolder
@@ -110,6 +111,47 @@ class VideoWallpaperService : WallpaperService() {
                 player?.let { if (weBelieveStarted || it.isPlaying) it.videoWidth else 0 } ?: 0,
                 player?.let { if (weBelieveStarted || it.isPlaying) it.videoHeight else 0 } ?: 0
             )
+        }
+
+        // Safety net for the event-driven draw loop. A frame notification can
+        // be coalesced or lost (SurfaceTexture buffer queues only notify on
+        // empty-to-non-empty transitions), and some decoders stall without
+        // ever reporting an error. The watchdog redraws periodically while
+        // visible so a stranded buffer gets consumed, and restarts the player
+        // if no frame has been presented for STALL_TIMEOUT_MS.
+        private var lastWatchdogFrameCount = -1L
+        private var lastWatchdogAdvanceMs = 0L
+        private var restartPosted = false
+
+        private val watchdogRunnable = object : Runnable {
+            override fun run() {
+                if (!visible) return
+                val h = renderHandler ?: return
+                val r = renderer ?: return
+                drawFrameRunnable.run()
+                if (gifPlayer == null) {
+                    val now = SystemClock.elapsedRealtime()
+                    val count = r.presentedFrameCount
+                    if (count != lastWatchdogFrameCount) {
+                        lastWatchdogFrameCount = count
+                        lastWatchdogAdvanceMs = now
+                    } else if (weBelieveStarted && !restartPosted &&
+                        now - lastWatchdogAdvanceMs > STALL_TIMEOUT_MS
+                    ) {
+                        Log.w(TAG, "No video frame presented for ${STALL_TIMEOUT_MS}ms " +
+                                "while playback is running - restarting player")
+                        restartPosted = true
+                        lastWatchdogAdvanceMs = now
+                        Handler(mainLooper).post {
+                            restartPosted = false
+                            lastWatchdogFrameCount = -1L
+                            val holder = currentHolder
+                            if (holder != null && visible) preparePlayer(holder)
+                        }
+                    }
+                }
+                h.postDelayed(this, WATCHDOG_INTERVAL_MS)
+            }
         }
 
         override fun onCreate(surfaceHolder: SurfaceHolder) {
@@ -496,7 +538,12 @@ class VideoWallpaperService : WallpaperService() {
          */
         private fun startDrawLoopIfVisible() {
             if (!visible) return
-            renderHandler?.post(drawFrameRunnable)
+            val h = renderHandler ?: return
+            h.removeCallbacks(watchdogRunnable)
+            lastWatchdogFrameCount = -1L
+            lastWatchdogAdvanceMs = SystemClock.elapsedRealtime()
+            h.post(drawFrameRunnable)
+            h.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
         }
 
         /** No-op now that drawing is event-driven rather than a loop —
@@ -504,7 +551,9 @@ class VideoWallpaperService : WallpaperService() {
          * and as a hook if a pending one-shot draw ever needs cancelling.
          */
         private fun stopDrawLoop() {
-            renderHandler?.removeCallbacks(drawFrameRunnable)
+            val h = renderHandler ?: return
+            h.removeCallbacks(drawFrameRunnable)
+            h.removeCallbacks(watchdogRunnable)
         }
 
         private fun releasePlayer() {
@@ -543,5 +592,7 @@ class VideoWallpaperService : WallpaperService() {
         const val PREF_SCALING_MODE = "scaling_mode"
         const val DEFAULT_SPEED = 1.0f
         const val DEFAULT_SCALING_MODE = MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+        private const val WATCHDOG_INTERVAL_MS = 200L
+        private const val STALL_TIMEOUT_MS = 3000L
     }
 }

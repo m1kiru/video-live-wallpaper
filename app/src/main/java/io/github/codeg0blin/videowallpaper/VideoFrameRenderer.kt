@@ -10,9 +10,10 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns an EGL context/surface bound to a wallpaper's raw Surface, so we can
@@ -97,18 +98,22 @@ class VideoFrameRenderer {
     private var lastViewportHeight: Int = 0
     private var lastScalingMode: ScalingMode? = null
 
-    // Set when a new frame has arrived and not yet been drawn. Atomic
-    // because onFrameAvailable fires on an arbitrary binder thread, not our
-    // render thread, and drawFrame must clear the flag before consuming the
-    // frame so a frame arriving during updateTexImage() can't be missed.
-    private val frameAvailable = AtomicBoolean(false)
+    // Monotonic count of frames actually presented to the wallpaper surface.
+    // The service's watchdog reads it to detect a decoder that stopped
+    // producing frames while MediaPlayer still claims to be playing.
+    @Volatile
+    var presentedFrameCount: Long = 0L
+        private set
+
+    // Timestamp of the frame currently latched into the video texture, so a
+    // draw with no new frame can skip the GL work instead of re-presenting
+    // an identical image.
+    private var lastPresentedTimestamp: Long = Long.MIN_VALUE
 
     /**
-     * Optional external hook called whenever a new frame arrives (same
-     * thread/timing as the internal frameAvailable flag — i.e. an
-     * arbitrary thread, not necessarily the render thread). Set this to
-     * schedule a draw exactly when needed instead of polling on a timer.
-     * Null is a valid/default state — nothing breaks if it's never set.
+     * Optional external hook called whenever a new frame arrives. Invoked
+     * on the render thread, in order with the draws it schedules. Null is
+     * a valid/default state — nothing breaks if it's never set.
      */
     var onFrameAvailableListener: (() -> Unit)? = null
 
@@ -220,19 +225,13 @@ class VideoFrameRenderer {
         )
 
         val surfaceTexture = SurfaceTexture(videoTextureId)
-        surfaceTexture.setOnFrameAvailableListener {
-            // Runs on an arbitrary thread per the SurfaceTexture docs, so
-            // no GL calls here — just flag internally and notify any
-            // external listener (e.g. so a caller can schedule a draw
-            // exactly when needed instead of polling on a fixed timer).
-            // No logging here deliberately — this fires every single
-            // frame for as long as the wallpaper is visible, so a log
-            // line here was pure diagnostic overhead (disk/logcat writes
-            // dozens of times a second, forever) useful only while
-            // confirming the pipeline worked during development.
-            frameAvailable.set(true)
+        // Deliver notifications on the render thread itself instead of an
+        // arbitrary binder thread: notifications and draws then share one
+        // ordered queue, so a draw can never overtake the notification that
+        // scheduled it.
+        surfaceTexture.setOnFrameAvailableListener({
             onFrameAvailableListener?.invoke()
-        }
+        }, Handler(Looper.myLooper() ?: Looper.getMainLooper()))
         videoSurfaceTexture = surfaceTexture
         videoSurface = Surface(surfaceTexture)
         return true
@@ -268,15 +267,29 @@ class VideoFrameRenderer {
         val texture = videoSurfaceTexture ?: return
         if (shaderProgram == 0) return
 
-        if (frameAvailable.getAndSet(false)) {
+        // Always try to consume the newest pending buffer rather than
+        // relying on a notification flag alone. A coalesced or dropped
+        // onFrameAvailable would otherwise strand a buffer in the
+        // SurfaceTexture queue forever: the decoder blocks on a full queue
+        // while MediaPlayer still reports RUNNING, no further callbacks
+        // arrive, and the wallpaper stays frozen on a stale frame (issue
+        // #7). updateTexImage() with no pending buffer is a no-op that
+        // leaves the current texture contents intact.
+        val frameTimestamp: Long
+        try {
             texture.updateTexImage()
             texture.getTransformMatrix(texMatrix)
+            frameTimestamp = texture.timestamp
+        } catch (e: IllegalStateException) {
+            // Surface abandoned mid-draw (engine tearing down): keep the
+            // last good frame instead of killing the render thread.
+            return
         }
 
-        if (videoWidth != lastVideoWidth || videoHeight != lastVideoHeight ||
+        val geometryChanged = videoWidth != lastVideoWidth || videoHeight != lastVideoHeight ||
             viewportWidth != lastViewportWidth || viewportHeight != lastViewportHeight ||
             scalingMode != lastScalingMode
-        ) {
+        if (geometryChanged) {
             updateGeometry(viewportWidth, viewportHeight, videoWidth, videoHeight)
             lastVideoWidth = videoWidth
             lastVideoHeight = videoHeight
@@ -284,6 +297,12 @@ class VideoFrameRenderer {
             lastViewportHeight = viewportHeight
             lastScalingMode = scalingMode
         }
+
+        // Nothing new to present: skip the whole GL draw/swap. Re-presenting
+        // an unchanged frame wastes GPU time for a wallpaper that runs
+        // continuously.
+        if (!geometryChanged && frameTimestamp == lastPresentedTimestamp) return
+        lastPresentedTimestamp = frameTimestamp
 
         GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -314,7 +333,9 @@ class VideoFrameRenderer {
         GLES20.glDisableVertexAttribArray(positionHandle)
         GLES20.glDisableVertexAttribArray(texCoordHandle)
 
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        if (EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+            presentedFrameCount++
+        }
     }
 
     /**
@@ -600,7 +621,9 @@ class VideoFrameRenderer {
         GLES20.glDisableVertexAttribArray(gifPositionHandle)
         GLES20.glDisableVertexAttribArray(gifTexCoordHandle)
 
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        if (EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+            presentedFrameCount++
+        }
     }
 
     /**
@@ -673,6 +696,7 @@ class VideoFrameRenderer {
     }
 
     private fun releaseInternal() {
+        lastPresentedTimestamp = Long.MIN_VALUE
         videoSurface?.release()
         videoSurface = null
         videoSurfaceTexture?.release()
